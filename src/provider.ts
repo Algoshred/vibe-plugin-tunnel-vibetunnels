@@ -2,9 +2,16 @@
  * VibeTunnelsProvider — implements the TunnelProvider interface against
  * a shared `frps` server. Spawns `frpc` subprocesses locally.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { Subprocess } from "bun";
 
 import {
@@ -41,14 +48,96 @@ async function gracefulKill(pid: number | undefined): Promise<void> {
   await sdkGracefulKill(pid, KILL_GRACE_MS);
 }
 
+const KEY_TOKEN_PREFIX = "token:";
+const SAFE_TUNNEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
 function configDir(): string {
   const dir = join(
     process.env["VIBECONTROLS_DIR"] ?? join(homedir(), ".boff", "vibecontrols"),
     "plugins",
     "tunnel-vibetunnels",
   );
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Best-effort on platforms that ignore POSIX chmod bits.
+  }
   return dir;
+}
+
+export function assertSafeTunnelId(tunnelId: string): string {
+  if (
+    !tunnelId ||
+    tunnelId === "." ||
+    tunnelId === ".." ||
+    tunnelId.includes("..") ||
+    !SAFE_TUNNEL_ID_RE.test(tunnelId)
+  ) {
+    throw new Error(`Invalid tunnelId for config file path: "${tunnelId}"`);
+  }
+  return tunnelId;
+}
+
+function isPathInsideConfigDir(
+  candidatePath: string,
+  baseDir: string,
+): boolean {
+  const resolvedBase = resolve(baseDir);
+  const resolvedCandidate = resolve(candidatePath);
+  return resolvedCandidate.startsWith(`${resolvedBase}${sep}`);
+}
+
+export function resolveSafeConfigPath(tunnelId: string): string {
+  const safeId = assertSafeTunnelId(tunnelId);
+  const baseDir = configDir();
+  const candidate = resolve(baseDir, `${safeId}.toml`);
+  if (!isPathInsideConfigDir(candidate, baseDir)) {
+    throw new Error(
+      `Refusing config path outside plugin directory: ${candidate}`,
+    );
+  }
+  return candidate;
+}
+
+function safeUnlinkConfig(candidatePath?: string): void {
+  if (!candidatePath) return;
+  const baseDir = configDir();
+  if (
+    !candidatePath.endsWith(".toml") ||
+    !isPathInsideConfigDir(candidatePath, baseDir)
+  ) {
+    return;
+  }
+  try {
+    if (existsSync(candidatePath)) {
+      unlinkSync(candidatePath);
+    }
+  } catch {
+    // Ignore ENOENT or race during cleanup.
+  }
+}
+
+function unlinkAllConfigFiles(): number {
+  const baseDir = configDir();
+  let removed = 0;
+  try {
+    for (const entry of readdirSync(baseDir)) {
+      if (!entry.endsWith(".toml")) continue;
+      const fullPath = resolve(baseDir, entry);
+      if (isPathInsideConfigDir(fullPath, baseDir)) {
+        try {
+          unlinkSync(fullPath);
+          removed += 1;
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    }
+  } catch {
+    // Directory may not exist yet.
+  }
+  return removed;
 }
 
 async function waitForFrpcStart(proc: Subprocess): Promise<{
@@ -266,10 +355,10 @@ export class VibeTunnelsProvider implements TunnelProvider {
       typeof req.metadata?.["backendTunnelId"] === "string"
         ? (req.metadata["backendTunnelId"] as string)
         : undefined;
-    const tunnelId = backendTunnelId ?? crypto.randomUUID();
+    const tunnelId = assertSafeTunnelId(backendTunnelId ?? crypto.randomUUID());
     const sessionId = hint.sessionId ?? crypto.randomUUID();
     const localHost = req.localHost ?? "127.0.0.1";
-    const configPath = join(configDir(), `${tunnelId}.toml`);
+    const configPath = resolveSafeConfigPath(tunnelId);
 
     // Combine the agent-side `customDomain` (passed via the issueSession
     // request body) with any control-plane custom domains the backend
@@ -285,6 +374,7 @@ export class VibeTunnelsProvider implements TunnelProvider {
       serverAddr: hint.serverAddr,
       serverPort: hint.serverPort,
       token: hint.token,
+      useEnvToken: true,
       proxyName: hint.proxyName,
       protocol: req.protocol,
       localHost,
@@ -300,49 +390,69 @@ export class VibeTunnelsProvider implements TunnelProvider {
       customDomains,
     });
 
-    writeFileSync(configPath, toml, "utf-8");
+    writeFileSync(configPath, toml, { encoding: "utf-8", mode: 0o600 });
+    try {
+      chmodSync(configPath, 0o600);
+    } catch {
+      // Best-effort on platforms that ignore POSIX chmod bits.
+    }
 
-    const info: TunnelInfo = {
-      id: tunnelId,
-      providerName: PROVIDER_NAME,
-      status: "starting",
-      protocol: req.protocol,
-      localPort: req.localPort,
-      localHost,
-      url: hint.managedHostname
-        ? `${req.protocol === "tcp" ? "tcp" : req.protocol}://${hint.managedHostname}`
-        : "",
-      managedHostname: hint.managedHostname,
-      customDomains,
-      sessionId,
-      shardId: hint.shardId,
-      createdAt: new Date().toISOString(),
-      metadata: {
-        configPath,
-        proxyName: hint.proxyName,
-      },
-    };
-    await this.upsertTunnel(info);
+    try {
+      // Persist the frps auth token exclusively in encrypted agent storage.
+      await this.storage.set(
+        STORAGE_NS,
+        KEY_TOKEN_PREFIX + tunnelId,
+        hint.token,
+      );
 
-    const session: TunnelSessionInfo = {
-      sessionId,
-      tunnelId,
-      provider: PROVIDER_NAME,
-      managedHostname: hint.managedHostname,
-      customDomains,
-      expiresAt: req.ttlSeconds
-        ? new Date(Date.now() + req.ttlSeconds * 1000).toISOString()
-        : undefined,
-      credentials: {
-        configPath,
-        proxyName: hint.proxyName,
-      },
-    };
-    const sessions = await this.loadSessions(tunnelId);
-    sessions.push(session);
-    await this.saveSessions(tunnelId, sessions);
+      const info: TunnelInfo = {
+        id: tunnelId,
+        providerName: PROVIDER_NAME,
+        status: "starting",
+        protocol: req.protocol,
+        localPort: req.localPort,
+        localHost,
+        url: hint.managedHostname
+          ? `${req.protocol === "tcp" ? "tcp" : req.protocol}://${hint.managedHostname}`
+          : "",
+        managedHostname: hint.managedHostname,
+        customDomains,
+        sessionId,
+        shardId: hint.shardId,
+        createdAt: new Date().toISOString(),
+        metadata: {
+          configPath,
+          proxyName: hint.proxyName,
+        },
+      };
+      await this.upsertTunnel(info);
 
-    return session;
+      const session: TunnelSessionInfo = {
+        sessionId,
+        tunnelId,
+        provider: PROVIDER_NAME,
+        managedHostname: hint.managedHostname,
+        customDomains,
+        expiresAt: req.ttlSeconds
+          ? new Date(Date.now() + req.ttlSeconds * 1000).toISOString()
+          : undefined,
+        credentials: {
+          configPath,
+          proxyName: hint.proxyName,
+        },
+      };
+      const sessions = await this.loadSessions(tunnelId);
+      sessions.push(session);
+      await this.saveSessions(tunnelId, sessions);
+
+      return session;
+    } catch (err) {
+      safeUnlinkConfig(configPath);
+      await this.storage
+        .delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId)
+        .catch(() => undefined);
+      throw err;
+    }
   }
 
   async start(tunnelId: string): Promise<TunnelInfo> {
@@ -362,12 +472,21 @@ export class VibeTunnelsProvider implements TunnelProvider {
       );
     }
     const frpcPath = await resolveFrpcBinary();
+    const storedToken = await this.storage.get(
+      STORAGE_NS,
+      KEY_TOKEN_PREFIX + tunnelId,
+    );
 
     this.log.info(`Spawning frpc for tunnel ${tunnelId}`);
+    const frpcEnv: Record<string, string | undefined> = { ...process.env };
+    if (storedToken) {
+      frpcEnv["VIBE_FRPC_AUTH_TOKEN"] = storedToken;
+    }
     const proc = Bun.spawn([frpcPath, "-c", configPath], {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      env: frpcEnv as Record<string, string>,
     });
     this.processes.set(tunnelId, proc);
 
@@ -437,8 +556,20 @@ export class VibeTunnelsProvider implements TunnelProvider {
   async delete(tunnelId: string): Promise<void> {
     await this.stop(tunnelId);
     const tunnels = await this.loadTunnels();
+    const existing = tunnels.find((t) => t.id === tunnelId);
+    const metaConfigPath =
+      typeof existing?.metadata?.["configPath"] === "string"
+        ? (existing.metadata["configPath"] as string)
+        : undefined;
+
     await this.saveTunnels(tunnels.filter((t) => t.id !== tunnelId));
     await this.storage.delete(STORAGE_NS, KEY_SESSIONS_PREFIX + tunnelId);
+    await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
+
+    safeUnlinkConfig(metaConfigPath);
+    if (SAFE_TUNNEL_ID_RE.test(tunnelId) && !tunnelId.includes("..")) {
+      safeUnlinkConfig(resolveSafeConfigPath(tunnelId));
+    }
   }
 
   async rotate(tunnelId: string): Promise<TunnelSessionInfo> {
@@ -446,8 +577,17 @@ export class VibeTunnelsProvider implements TunnelProvider {
     const info = tunnels.find((t) => t.id === tunnelId);
     if (!info) throw new Error(`Tunnel ${tunnelId} not found`);
 
-    // Stop first so the new frpc can bind cleanly.
+    // Stop first and purge old config/token artifacts before re-issue.
     await this.stop(tunnelId);
+    const metaConfigPath =
+      typeof info.metadata?.["configPath"] === "string"
+        ? (info.metadata["configPath"] as string)
+        : undefined;
+    safeUnlinkConfig(metaConfigPath);
+    if (SAFE_TUNNEL_ID_RE.test(tunnelId) && !tunnelId.includes("..")) {
+      safeUnlinkConfig(resolveSafeConfigPath(tunnelId));
+    }
+    await this.storage.delete(STORAGE_NS, KEY_TOKEN_PREFIX + tunnelId);
 
     // Without a fresh controlPlanePayload from the backend we cannot
     // re-issue here. The caller (backend) is expected to mint a new
@@ -548,7 +688,10 @@ export class VibeTunnelsProvider implements TunnelProvider {
     for (const key of keys) {
       await this.storage.delete(STORAGE_NS, key);
     }
-    this.log.info(`Nuked ${keys.length} storage key(s) under "${STORAGE_NS}"`);
+    const removedConfigs = unlinkAllConfigFiles();
+    this.log.info(
+      `Nuked ${keys.length} storage key(s) under "${STORAGE_NS}" and unlinked ${removedConfigs} config file(s)`,
+    );
   }
 
   detachAll(): void {

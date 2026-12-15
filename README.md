@@ -47,8 +47,15 @@ tunnel provider.
 
 ## Security
 
-- frpc auth tokens are never logged.
-- All storage goes through the agent's encrypted Skalex adapter.
+- frpc auth tokens are never logged and are never written in plaintext to TOML
+  files on disk. Tokens are persisted in encrypted agent storage (Skalex) and
+  injected ephemerally into the `frpc` subprocess via the `VIBE_FRPC_AUTH_TOKEN`
+  environment variable (`token = "{{ .Envs.VIBE_FRPC_AUTH_TOKEN }}"`).
+- Non-secret `frpc` TOML config files are written with owner-only permissions
+  (`0o600`) inside a `0o700` plugin directory, and are unlinked with safe path
+  validation on tunnel deletion, failed session creation, rotation, and nuke.
+- All tunnel metadata, session records, and auth tokens pass through the
+  agent's encrypted Skalex storage adapter.
 - The plugin verifies the frpc binary checksum against a pinned
   manifest before execution when auto-downloading.
 
