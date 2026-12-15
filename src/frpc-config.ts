@@ -7,6 +7,12 @@ export interface FrpcConfigInput {
   serverAddr: string;
   serverPort: number;
   token: string;
+  /**
+   * When true, emit an `frpc` Go-template environment variable reference
+   * (`{{ .Envs.VIBE_FRPC_AUTH_TOKEN }}`) instead of serializing the raw
+   * auth token into the TOML file on disk (BOFF-17643).
+   */
+  useEnvToken?: boolean;
   proxyName: string;
   protocol: "http" | "https" | "tcp" | "udp";
   localHost: string;
@@ -109,7 +115,11 @@ export function buildFrpcConfig(input: FrpcConfigInput): string {
   lines.push("");
   lines.push("[auth]");
   lines.push(`method = "token"`);
-  lines.push(`token = "${input.token}"`);
+  lines.push(
+    input.useEnvToken
+      ? `token = "{{ .Envs.VIBE_FRPC_AUTH_TOKEN }}"`
+      : `token = "${input.token}"`,
+  );
   lines.push("");
   if (input.tlsEnable) {
     lines.push("[transport.tls]");
